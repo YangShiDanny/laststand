@@ -1,0 +1,130 @@
+name: laststand CI
+
+# 触发：推 main/master、PR、打 v* 标签（标签额外发 Release）、手动触发
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RAYLIB_VERSION: '6.2'
+
+jobs:
+  linux:
+    name: Linux 构建与验收
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装系统依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config librsvg2-bin xvfb unzip curl zip \
+            libx11-dev libxcursor-dev libxinerama-dev libxrandr-dev \
+            libxi-dev libgl1-mesa-dev libasound2-dev libpulse-dev
+
+      - name: 安装 raylib 6.2 (Linux 预编译包)
+        run: |
+          curl -fsSL -o /tmp/raylib.tar.gz \
+            "https://github.com/raysan5/raylib/releases/download/${RAYLIB_VERSION}/raylib-${RAYLIB_VERSION}_linux_amd64.tar.gz"
+          mkdir -p /tmp/raylib
+          tar xzf /tmp/raylib.tar.gz -C /tmp/raylib --strip-components=1
+          cat > /tmp/raylib/raylib.pc <<'EOF'
+          prefix=/tmp/raylib
+          Name: raylib
+          Description: raylib
+          Version: 6.2
+          Libs: -L${prefix}/lib -lraylib -lpthread -ldl -lm
+          Cflags: -I${prefix}/include
+          EOF
+          echo "PKG_CONFIG_PATH=/tmp/raylib" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=/tmp/raylib/lib" >> "$GITHUB_ENV"
+
+      - name: 构建
+        run: make
+
+      - name: 自检
+        run: xvfb-run -a ./laststand --selfcheck
+
+      - name: 验收截图
+        # bigshot 需要 1920x1080 视口，给虚拟屏幕足够尺寸
+        run: xvfb-run -a -s "-screen 0 1920x1080x24" make acc
+
+      - name: 联机测试
+        # GitHub Runner 上组播可能不通，失败只告警不阻断
+        run: make nettest || echo "::warning::组播在 CI 环境不可用，联机测试跳过"
+
+      - name: 上传验收截图
+        uses: actions/upload-artifact@v4
+        with:
+          name: laststand-screenshots
+          path: shot*.png
+          if-no-files-found: warn
+
+  windows:
+    name: Windows exe 打包
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装系统依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64 librsvg2-bin unzip curl zip
+
+      - name: 下载 raylib 6.2 Win64 库
+        run: |
+          curl -fsSL -o /tmp/rlwin.zip \
+            "https://github.com/raysan5/raylib/releases/download/${RAYLIB_VERSION}/raylib-${RAYLIB_VERSION}_win64_mingw-w64.zip"
+          mkdir -p /tmp/rlwin thirdparty/raylib-win64
+          unzip -q /tmp/rlwin.zip -d /tmp/rlwin
+          cp -r "/tmp/rlwin/raylib-${RAYLIB_VERSION}_win64_mingw-w64/include" thirdparty/raylib-win64/
+          cp -r "/tmp/rlwin/raylib-${RAYLIB_VERSION}_win64_mingw-w64/lib" thirdparty/raylib-win64/
+
+      - name: 生成 SVG 缓存
+        run: |
+          mkdir -p assets/cache
+          for svg in assets/*.svg; do
+            name=$(basename "$svg" .svg)
+            rsvg-convert -z 3 "$svg" -o "assets/cache/$name.png"
+          done
+          echo "生成 PNG: $(ls assets/cache/*.png | wc -l)"
+
+      - name: 交叉编译并打包
+        run: make win
+
+      - name: 打包为 zip
+        run: cd dist_win && zip -r ../laststand-windows.zip .
+
+      - name: 上传 Windows 包
+        uses: actions/upload-artifact@v4
+        with:
+          name: laststand-windows
+          path: laststand-windows.zip
+
+  release:
+    name: 发布 Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: 下载 Windows 包
+        uses: actions/download-artifact@v4
+        with:
+          name: laststand-windows
+
+      - name: 发布
+        uses: softprops/action-gh-release@v2
+        with:
+          files: laststand-windows.zip
+          generate_release_notes: true
