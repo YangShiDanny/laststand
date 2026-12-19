@@ -162,16 +162,54 @@ jobs:
       - name: 打包为 zip
         run: cd dist_macos && zip -r ../laststand-macos.zip .
 
-      - name: 上传 macOS 包
+      - name: 上传 macOS 包 (arm64)
         uses: actions/upload-artifact@v4
         with:
-          name: laststand-macos
+          name: laststand-macos-arm64
           path: laststand-macos.zip
+
+  macos-x86:
+    name: macOS x86_64 应用打包 (Intel)
+    runs-on: macos-13
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 librsvg
+        run: brew install librsvg
+
+      - name: 下载 raylib 6.2 macOS 库
+        run: |
+          curl -fsSL -o /tmp/rlmac.tar.gz \
+            "https://github.com/raysan5/raylib/releases/download/${RAYLIB_VERSION}/raylib-${RAYLIB_VERSION}_macos.tar.gz"
+          mkdir -p thirdparty/raylib-macos
+          tar xzf /tmp/rlmac.tar.gz -C thirdparty/raylib-macos --strip-components=1
+
+      - name: 生成 SVG 缓存
+        run: |
+          mkdir -p assets/cache
+          for svg in assets/*.svg; do
+            name=$(basename "$svg" .svg)
+            rsvg-convert -z 3 "$svg" -o "assets/cache/$name.png"
+          done
+          echo "生成 PNG: $(ls assets/cache/*.png | wc -l)"
+
+      - name: 构建并打包 x86_64 分发包
+        run: make mac-dist-x86
+
+      - name: 打包为 zip
+        run: cd dist_macos_x86 && zip -r ../laststand-macos-x86.zip .
+
+      - name: 上传 macOS 包 (x86_64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: laststand-macos-x86
+          path: laststand-macos-x86.zip
 
   release:
     name: 发布 Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows, macos]
+    needs: [linux, windows, macos, macos-x86]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -188,11 +226,17 @@ jobs:
           name: laststand-windows
           path: packages/windows
 
-      - name: 下载 macOS 包
+      - name: 下载 macOS 包 (arm64)
         uses: actions/download-artifact@v4
         with:
-          name: laststand-macos
-          path: packages/macos
+          name: laststand-macos-arm64
+          path: packages/macos-arm64
+
+      - name: 下载 macOS 包 (x86_64)
+        uses: actions/download-artifact@v4
+        with:
+          name: laststand-macos-x86
+          path: packages/macos-x86
 
       - name: 发布
         uses: softprops/action-gh-release@v2
@@ -200,5 +244,6 @@ jobs:
           files: |
             packages/linux/laststand-linux.zip
             packages/windows/laststand-windows.zip
-            packages/macos/laststand-macos.zip
+            packages/macos-arm64/laststand-macos.zip
+            packages/macos-x86/laststand-macos-x86.zip
           generate_release_notes: true

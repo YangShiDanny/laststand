@@ -65,14 +65,16 @@ linux-dist: main.c
 	@echo "完成: dist_linux/ (run.sh 启动)"
 
 # macOS 分发包：用 $(MACRL) 预编译静态库，单文件二进制 + assets + 音效
+# 架构由 $(MAC_ARCH) 决定：arm64 构建（macos-latest）不传，x86_64 构建传 -arch x86_64
+MAC_FRAMEWORKS := -framework Cocoa -framework OpenGL -framework IOKit \
+	-framework CoreFoundation -framework CoreVideo \
+	-framework AudioToolbox -framework GameController \
+	-framework ForceFeedback -framework QuartzCore -framework Metal
+
 mac-dist: main.c
-	@echo "构建 macOS 分发包 (clang)"
-	clang -O2 -Wall -I$(MACRL)/include main.c -o laststand_mac \
-		$(MACRL)/lib/libraylib.a \
-		-framework Cocoa -framework OpenGL -framework IOKit \
-		-framework CoreFoundation -framework CoreVideo \
-		-framework AudioToolbox -framework GameController \
-		-framework ForceFeedback -framework QuartzCore -framework Metal -lm
+	@echo "构建 macOS 分发包 (clang, 本机架构)"
+	clang $(MAC_ARCH) -O2 -Wall -I$(MACRL)/include main.c -o laststand_mac \
+		$(MACRL)/lib/libraylib.a $(MAC_FRAMEWORKS) -lm
 	@mkdir -p dist_macos/assets/cache dist_macos/assets/sfx
 	@cp -r assets/*.svg dist_macos/assets/
 	@cp -r assets/cache/*.png dist_macos/assets/cache/
@@ -81,6 +83,20 @@ mac-dist: main.c
 	@printf '#!/bin/sh\ncd "$$(dirname "$$0")"\nexec ./laststand "$$@"\n' > dist_macos/run.sh
 	@chmod +x dist_macos/run.sh
 	@echo "完成: dist_macos/ (run.sh 启动)"
+
+# x86_64 macOS 分发包（Intel Mac）：在 macos-13 runner 上显式 -arch x86_64 构建
+mac-dist-x86: main.c
+	@echo "构建 macOS 分发包 (clang, x86_64 Intel)"
+	clang -arch x86_64 -O2 -Wall -I$(MACRL)/include main.c -o laststand_mac_x86 \
+		$(MACRL)/lib/libraylib.a $(MAC_FRAMEWORKS) -lm
+	@mkdir -p dist_macos_x86/assets/cache dist_macos_x86/assets/sfx
+	@cp -r assets/*.svg dist_macos_x86/assets/
+	@cp -r assets/cache/*.png dist_macos_x86/assets/cache/
+	@cp -r assets/sfx/*.wav dist_macos_x86/assets/sfx/
+	@cp laststand_mac_x86 dist_macos_x86/laststand
+	@printf '#!/bin/sh\ncd "$$(dirname "$$0")"\nexec ./laststand "$$@"\n' > dist_macos_x86/run.sh
+	@chmod +x dist_macos_x86/run.sh
+	@echo "完成: dist_macos_x86/ (run.sh 启动)"
 
 # 只预生成缓存，不开窗口
 precache: laststand
@@ -111,8 +127,8 @@ nettest: laststand
 	 echo "nettest PASS" || { echo "nettest FAIL"; exit 1; }
 
 clean:
-	rm -f laststand laststand.exe laststand_mac *.png.bak
+	rm -f laststand laststand.exe laststand_mac laststand_mac_x86 *.png.bak
 	rm -f assets/cache/*.png
 	rmdir assets/cache 2>/dev/null || true
 
-.PHONY: all precache acc nettest win linux-dist mac-dist clean
+.PHONY: all precache acc nettest win linux-dist mac-dist mac-dist-x86 clean

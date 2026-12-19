@@ -54,8 +54,33 @@ typedef socklen_t net_socklen_t;
 
 #define LOGICAL_W 800.0f
 #define LOGICAL_H 600.0f
-#define WORLD_W 2400.0f
-#define WORLD_H 1800.0f
+/* scratch 舞台=480×360，玩家在一屏里看到的世界范围就是它。逻辑分辨率保持
+ * 800×600（HUD/准星布局不变），但世界层额外放大 WORLD_ZOOM=800/480=1.667，
+ * 于是相机可见世界窗口=VIEW_W×VIEW_H=480×360，正好对齐 scratch，画面元素更大。
+ * 鼠标坐标 / 相机 clamp / 背景反解都要同步除这个系数。 */
+#define VIEW_W 480.0f
+#define VIEW_H 360.0f
+#define WORLD_ZOOM (LOGICAL_W / VIEW_W)
+/* 地图尺寸对齐 mmo「死亡公路」：边界 X∈[-750,750] Y∈[-479,479] → 1500×958。
+ * 世界坐标原点在左上角；mmo 中心(0,0)是障碍车辆，出生点挪到下方公路 (750,560)。 */
+#define WORLD_W 1500.0f
+#define WORLD_H 958.0f
+/* mmo 碰撞：玩家用矩形碰撞箱（mmo「玩家移动碰撞箱」34.61×19.84，
+ * 按士兵视觉高 64 换算 → 约 24×14），空气墙=矩形世界边界，分步移动防穿墙。 */
+#define PLAYER_HIT_W 24.0f
+#define PLAYER_HIT_H 14.0f
+#define MOVE_STEP_MAX 6.0f     /* 分步移动单步最大距离（< 碰撞箱尺寸） */
+/* 出生点：死亡公路地图中心区域是障碍（车辆），挪到下方公路空地 (750,560) */
+#define SPAWN_X 750.0f
+#define SPAWN_Y 560.0f
+/* 地图三张 SVG 共享同一套原始坐标系，但画布 viewBox 尺寸不同：
+ * 视觉 867.21321×516.59931、碰撞 805.22446×501、空气墙 798.23324×471.0858。
+ * 世界按"视觉 SVG 铺满 0..WORLD_W×0..WORLD_H"定义，所以碰撞图必须换算回视觉坐标系
+ * 再采样，否则同一障碍在视觉/碰撞里位置错开（碰撞整体偏移几像素）。 */
+#define VIS_VB_W 867.21321f
+#define VIS_VB_H 516.59931f
+#define COL_VB_W 805.22446f
+#define COL_VB_H 501.0f
 #define FPS 60
 #define MAX_WEAPONS 24
 #define MAX_BULLETS 1024
@@ -111,6 +136,119 @@ static Color cmul(Color c, float a) {
                    (unsigned char)(c.b * a), 255};
 }
 
+/* ---- 碰撞：对齐 mmo「地图空气墙 + 地图碰撞箱 + 玩家移动碰撞箱」----
+ * mmo 用矩形空气墙做边界、地图碰撞箱造型做像素障碍（touching 非透明像素）、
+ * 玩家矩形碰撞箱分步推进，每步检测撞墙即回退该轴。
+ * 这里碰撞箱 PNG 的 alpha≥128 像素=障碍，按世界比例拉伸采样。 */
+static unsigned char *g_col_mask = NULL;   /* 1=障碍 0=可通行（collision_init 填充） */
+static int g_col_w = 0, g_col_h = 0;
+
+/* 世界坐标是否落在障碍像素上（边界外也算墙）。
+ * 关键：碰撞 SVG 的 viewBox(805×501) 和视觉 SVG(867×517) 不同但共享原始坐标系，
+ * 世界按视觉图铺满定义，所以先把世界坐标换算回"视觉原始坐标"，再按比例定位碰撞 PNG 像素。
+ * 若直接用 wx/WORLD_W*g_col_w（假设碰撞图也铺满世界），同一障碍会整体偏移几像素。 */
+static int world_solid(float wx, float wy) {
+    if (wx < 0 || wy < 0 || wx >= WORLD_W || wy >= WORLD_H) return 1;
+    if (!g_col_mask) return 0;   /* 未加载时退化为无像素障碍 */
+    int px = (int)(wx / WORLD_W * (VIS_VB_W / COL_VB_W) * g_col_w);
+    int py = (int)(wy / WORLD_H * (VIS_VB_H / COL_VB_H) * g_col_h);
+    if (px < 0) px = 0;
+    if (px >= g_col_w) px = g_col_w - 1;
+    if (py < 0) py = 0;
+    if (py >= g_col_h) py = g_col_h - 1;
+    return g_col_mask[py * g_col_w + px];
+}
+/* 玩家 AABB（中心 p，半宽 hw/半高 hh）是否碰到障碍：采样四角+四边中点+中心 */
+static int aabb_blocked(Vector2 p, float hw, float hh) {
+    const float xs[3] = {p.x - hw, p.x, p.x + hw};
+    const float ys[3] = {p.y - hh, p.y, p.y + hh};
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++)
+            if (world_solid(xs[i], ys[j])) return 1;
+    return 0;
+}
+static Vector2 collide_airwall(Vector2 p, float half_w, float half_h) {
+    p.x = clampf(p.x, half_w, WORLD_W - half_w);
+    p.y = clampf(p.y, half_h, WORLD_H - half_h);
+    return p;
+}
+static int aabb_in_bounds(Vector2 p, float hw, float hh) {
+    return p.x >= hw && p.x <= WORLD_W - hw && p.y >= hh && p.y <= WORLD_H - hh;
+}
+/* 斜面绕行探测：axis(0=x,1=y) 主方向被挡时，沿另一轴 ±探测距离找一个能让主方向通行的一侧。
+ * 返回 +1/-1（侧移方向），0=两侧都绕不过（真死角）。探测距离取玩家碰撞箱数倍，
+ * 足以跨过薄障碍；主方向每步仍只侧移一个 step（速度大小与前进相同）。 */
+static int slide_direction(Vector2 pos, int axis, float axis_step, float hw, float hh) {
+    float probe = fmaxf(40.0f, (axis == 0 ? hh : hw) * 6.0f);
+    for (int s = -1; s <= 1; s += 2) {
+        Vector2 side = pos;
+        if (axis == 0) side.y += s * probe; else side.x += s * probe;
+        if (!aabb_in_bounds(side, hw, hh) || aabb_blocked(side, hw, hh)) continue;
+        Vector2 after = side;
+        if (axis == 0) after.x += axis_step; else after.y += axis_step;
+        if (aabb_in_bounds(after, hw, hh) && !aabb_blocked(after, hw, hh)) return s;
+    }
+    return 0;
+}
+/* 分步移动：把一帧位移拆成若干小步，逐步解算空气墙+像素障碍，避免高速穿墙。
+ * 撞墙不"卡死"而是"绕"：每个子步独立逐轴尝试——x 不能动就只动 y，y 不能动就只动 x。
+ * 若纯单轴前进被斜面墙挡住（另一轴本无输入），则按 slide_direction 侧移一个 step，
+ * 速度大小与前进相同（把被挡轴的速度转到侧向），绕开斜面而不是停住。
+ * 关键：绝不能改 step 本身（原实现 step.x=0 会让该轴在本帧剩余子步里再也不尝试）。 */
+static Vector2 move_with_collision(Vector2 pos, Vector2 delta, Vector2 *vel) {
+    float dist = sqrtf(vlen2(delta));
+    int steps = (int)ceilf(dist / MOVE_STEP_MAX);
+    if (steps < 1) steps = 1;
+    Vector2 step = vmul(delta, 1.0f / steps);
+    float hw = PLAYER_HIT_W * 0.5f, hh = PLAYER_HIT_H * 0.5f;
+    for (int i = 0; i < steps; i++) {
+        int want_x = (step.x != 0), want_y = (step.y != 0);
+        float vx = vel ? vel->x : 0, vy = vel ? vel->y : 0;
+        int x_moved = 0, y_moved = 0, slid = 0, slide_sign = 0;
+        if (want_x) {
+            float nx = pos.x + step.x;
+            if (aabb_in_bounds(V2(nx, pos.y), hw, hh) && !aabb_blocked(V2(nx, pos.y), hw, hh)) {
+                pos.x = nx; x_moved = 1;
+            }
+        }
+        if (want_y) {
+            float ny = pos.y + step.y;
+            if (aabb_in_bounds(V2(pos.x, ny), hw, hh) && !aabb_blocked(V2(pos.x, ny), hw, hh)) {
+                pos.y = ny; y_moved = 1;
+            }
+        }
+        /* 绕行：仅当纯单轴前进被挡（另一轴无输入）时触发；斜向输入时另一轴本就在滑，不重复处理 */
+        if (want_x && !x_moved && !want_y) {
+            slide_sign = slide_direction(pos, 0, step.x, hw, hh);
+            if (slide_sign != 0) {
+                float ny = pos.y + slide_sign * fabsf(step.x);
+                if (aabb_in_bounds(V2(pos.x, ny), hw, hh) && !aabb_blocked(V2(pos.x, ny), hw, hh)) {
+                    pos.y = ny; y_moved = 1; slid = 1;
+                }
+            }
+        } else if (want_y && !y_moved && !want_x) {
+            slide_sign = slide_direction(pos, 1, step.y, hw, hh);
+            if (slide_sign != 0) {
+                float nx = pos.x + slide_sign * fabsf(step.y);
+                if (aabb_in_bounds(V2(nx, pos.y), hw, hh) && !aabb_blocked(V2(nx, pos.y), hw, hh)) {
+                    pos.x = nx; x_moved = 1; slid = 1;
+                }
+            }
+        }
+        if (vel) {
+            if (slid) {
+                /* 速度大小保持，方向转到绕行的那一轴 */
+                if (want_x) { vel->x = 0; vel->y = slide_sign * fabsf(vx); }
+                else        { vel->y = 0; vel->x = slide_sign * fabsf(vy); }
+            } else {
+                if (want_x && !x_moved) vel->x = 0;   /* 只清被挡的轴，另一轴保留 */
+                if (want_y && !y_moved) vel->y = 0;
+            }
+        }
+    }
+    return collide_airwall(pos, hw, hh);
+}
+
 /* ---- 贴图缓存：随包 SVG -> 本地 cache 下的 PNG -> raylib ----
  * 包里只放 SVG；开窗口之前先把全部 SVG 转进 assets/cache/，
  * 已生成且 SVG 没改过的直接复用缓存，下次启动不再转换。
@@ -122,6 +260,7 @@ static char g_tex_name[MAX_TEX][64];   /* 固定数组，避免 strdup 泄漏（
 static char g_cache_dir[512] = "";
 /* 每张枪贴图自动检测的枪口位置（纹理归一化坐标），由 alpha 通道最右端算出 */
 static float g_tex_muzzle_x[MAX_TEX], g_tex_muzzle_y[MAX_TEX];
+static int g_map_tex = -1;   /* 死亡公路地图背景纹理索引 */
 
 static const char *ASSET_FILES[] = {
     "soldier",
@@ -130,7 +269,46 @@ static const char *ASSET_FILES[] = {
     "gun_type95", "gun_type95_modern", "gun_as50", "gun_as50_fire",
     "gun_mk18", "gun_akm", "gun_ar15", "gun_m249", "gun_g18c", "gun_g17",
     "gun_m14", "gun_saiga12", "gun_ump45", "gun_mp9", "gun_aa12", "gun_fn57",
+    "map_deathroad",          /* mmo 死亡公路地图背景（铺满世界） */
+    "map_deathroad_collision",/* mmo 碰撞箱：alpha 非透明=障碍，做像素级碰撞 */
 };
+
+/* ---- 地图像素碰撞：碰撞箱 PNG 的 alpha 通道按世界比例拉伸 ----
+ * 位图变量与检测函数已在碰撞区（文件前部）声明。 */
+static void collision_init(const char *dir) {
+    (void)dir;   /* 缓存目录已在 g_cache_dir */
+    char png[1024];
+    snprintf(png, sizeof(png), "%s/map_deathroad_collision.png", g_cache_dir);
+    Image im = LoadImage(png);
+    if (!im.data) { fprintf(stderr, "[warn] 碰撞箱加载失败: %s\n", png); return; }
+    Color *px = LoadImageColors(im);
+    g_col_w = im.width; g_col_h = im.height;
+    g_col_mask = (unsigned char *)malloc((size_t)g_col_w * g_col_h);
+    int solid = 0;
+    for (int i = 0; i < g_col_w * g_col_h; i++) {
+        g_col_mask[i] = (px[i].a >= 128) ? 1 : 0;
+        solid += g_col_mask[i];
+    }
+    UnloadImageColors(px);
+    UnloadImage(im);
+    printf("[collision] 障碍位图 %dx%d 障碍像素=%d\n", g_col_w, g_col_h, solid);
+}
+
+/* 出生点兜底：SPAWN 若落在障碍里（地图改动/像素对齐后可能发生），
+ * 从 SPAWN 出发按半径递增、角度扫描，找玩家 AABB 完全不碰障碍的最近点。 */
+static Vector2 safe_spawn(void) {
+    float hw = PLAYER_HIT_W * 0.5f, hh = PLAYER_HIT_H * 0.5f;
+    Vector2 base = V2(SPAWN_X, SPAWN_Y);
+    if (!aabb_blocked(base, hw, hh)) return base;
+    for (float r = 8.0f; r <= 400.0f; r += 8.0f) {
+        for (int k = 0; k < 72; k++) {
+            float a = k * (2.0f * PI / 72.0f);
+            Vector2 p = V2(base.x + cosf(a) * r, base.y + sinf(a) * r);
+            if (aabb_in_bounds(p, hw, hh) && !aabb_blocked(p, hw, hh)) return p;
+        }
+    }
+    return base;   /* 极端情况：实在找不到就返回原点，由逐轴解算推出去 */
+}
 
 static void cache_init(const char *dir) {
     snprintf(g_cache_dir, sizeof(g_cache_dir), "%s/cache", dir);
@@ -493,8 +671,8 @@ static float g_damage_flash = 0, g_hit_marker = 0, g_dead_timer = 0;
 static Vector2 mouse_logical(void);   /* 前向声明：camera_target 开镜时要读鼠标屏幕位置 */
 
 static Vector2 camera_clamp(Vector2 c) {
-    c.x = clampf(c.x, 0, WORLD_W - LOGICAL_W);
-    c.y = clampf(c.y, 0, WORLD_H - LOGICAL_H);
+    c.x = clampf(c.x, 0, WORLD_W - VIEW_W);
+    c.y = clampf(c.y, 0, WORLD_H - VIEW_H);
     return c;
 }
 static Vector2 camera_target(void) {
@@ -505,13 +683,14 @@ static Vector2 camera_target(void) {
     Vector2 focus = vadd(g_player.pos, look);
     if (g_ads) {
         /* 开镜：镜头焦点往鼠标方向平移，鼠标离屏幕中心越远、看到的范围越大。
-         * 用相对屏幕中心的偏移乘倍数，限制上限避免玩家完全出画。 */
+         * 用相对屏幕中心的偏移乘倍数，限制上限避免玩家完全出画。
+         * 鼠标是逻辑像素，转成世界单位要除 WORLD_ZOOM。 */
         Vector2 mo = vsub(mouse_logical(), V2(LOGICAL_W / 2, LOGICAL_H / 2));
         float ox = clampf(mo.x * ADS_CAM_K, -LOGICAL_W * ADS_CAM_MAX, LOGICAL_W * ADS_CAM_MAX);
         float oy = clampf(mo.y * ADS_CAM_K, -LOGICAL_H * ADS_CAM_MAX, LOGICAL_H * ADS_CAM_MAX);
-        focus = vadd(focus, V2(ox, oy));
+        focus = vadd(focus, V2(ox / WORLD_ZOOM, oy / WORLD_ZOOM));
     }
-    return camera_clamp(vsub(focus, V2(LOGICAL_W/2, LOGICAL_H/2)));
+    return camera_clamp(vsub(focus, V2(VIEW_W/2, VIEW_H/2)));
 }
 static void camera_snap(void) { g_camera = camera_target(); }
 static void camera_step(float dt) {
@@ -541,7 +720,8 @@ static Vector2 mouse_logical(void) {
     return V2((m.x - g_ox) / g_scale, (m.y - g_oy) / g_scale);
 }
 static Vector2 mouse_world(void) {
-    return vadd(mouse_logical(), g_camera);
+    /* 逻辑屏幕坐标 → 世界坐标：先除放大系数得到世界窗口内偏移，再加相机左上角 */
+    return vadd(vmul(mouse_logical(), 1.0f / WORLD_ZOOM), g_camera);
 }
 
 /* ---- 字体码点自动收集（覆盖 HUD 里的中文）---- */
@@ -639,12 +819,14 @@ static void init_game(const char *asset_dir) {
     srand((unsigned int)time(NULL));
     /* 音效：必须在 InitWindow 之后（音频设备依赖平台初始化），无声卡自动静默降级 */
     sfx_init(asset_dir);
-    /* 士兵贴图由随包 SVG 在启动时转成 PNG；地图不用贴图，画深色网格即可 */
+    /* 士兵与死亡公路地图贴图由随包 SVG 在启动时转成 PNG */
     tex_load(asset_dir, "soldier");
+    g_map_tex = tex_load(asset_dir, "map_deathroad");
+    collision_init(asset_dir);
     init_weapons(asset_dir);
 
     memset(&g_player, 0, sizeof(g_player));
-    g_player.pos = V2(WORLD_W / 2, WORLD_H / 2);
+    g_player.pos = safe_spawn();
     g_player.aim = V2(1, 0);
     g_player.radius = 16;
     g_player.hp = 100;
@@ -856,12 +1038,10 @@ static void on_fired(void) {
     g_last_fire_dir = g_player.aim;
     g_fire_seq++;
 
-    /* 后坐力直接推玩家真实位置：位移永久保留，不回弹；只有准星自动归位 */
-    g_player.pos = vadd(g_player.pos, vmul(g_player.aim, -RECOIL_PUSH));
-    if (g_player.pos.x < g_player.radius) g_player.pos.x = g_player.radius;
-    if (g_player.pos.x > WORLD_W - g_player.radius) g_player.pos.x = WORLD_W - g_player.radius;
-    if (g_player.pos.y < g_player.radius) g_player.pos.y = g_player.radius;
-    if (g_player.pos.y > WORLD_H - g_player.radius) g_player.pos.y = WORLD_H - g_player.radius;
+    /* 后坐力直接推玩家真实位置：位移永久保留，不回弹；只有准星自动归位。
+     * 必须走像素障碍碰撞（不能只钳制世界边界），否则朝墙后退会把玩家推进墙里。 */
+    Vector2 kick_delta = vmul(g_player.aim, -RECOIL_PUSH);
+    g_player.pos = move_with_collision(g_player.pos, kick_delta, NULL);
     g_cross_rise = CROSS_RISE;
     g_cross_kick = 1.0f;
 }
@@ -1152,7 +1332,7 @@ static void damage_remote(RemotePlayer *r, float dmg) {
 
 static void respawn_player(void) {
     g_player.hp = MAX_HP;
-    g_player.pos = V2(WORLD_W / 2, WORLD_H / 2);
+    g_player.pos = safe_spawn();
     g_player.vel = V2(0, 0);
     g_dead_timer = 0;
     g_damage_flash = 0;
@@ -1206,11 +1386,8 @@ static void update_game(float dt) {
         g_player.vel.x = (g_player.vel.x + ix * 0.48f * k) * damp;
         g_player.vel.y = (g_player.vel.y + iy * 0.48f * k) * damp;
     }
-    g_player.pos = vadd(g_player.pos, vmul(g_player.vel, k));
-    if (g_player.pos.x < g_player.radius) { g_player.pos.x = g_player.radius; g_player.vel.x = 0; }
-    if (g_player.pos.x > WORLD_W - g_player.radius) { g_player.pos.x = WORLD_W - g_player.radius; g_player.vel.x = 0; }
-    if (g_player.pos.y < g_player.radius) { g_player.pos.y = g_player.radius; g_player.vel.y = 0; }
-    if (g_player.pos.y > WORLD_H - g_player.radius) { g_player.pos.y = WORLD_H - g_player.radius; g_player.vel.y = 0; }
+    /* mmo 式分步移动 + 矩形空气墙碰撞（防高速穿墙、贴墙滑动） */
+    g_player.pos = move_with_collision(g_player.pos, vmul(g_player.vel, k), &g_player.vel);
 
     /* 开镜：右键或 C 键，镜头往鼠标方向平移以扩大视野（--ads 验收可强制） */
     g_ads = g_ads_forced || IsMouseButtonDown(MOUSE_RIGHT_BUTTON) || IsKeyDown(KEY_C);
@@ -1263,6 +1440,8 @@ static void update_game(float dt) {
         if (b->life <= 0) continue;
         b->pos = vadd(b->pos, vmul(b->vel, dt));
         b->life -= dt;
+        /* 地图障碍：子弹碰到碰撞箱非透明像素或出界即消失（火花走 life<=0 分支） */
+        if (b->life > 0 && world_solid(b->pos.x, b->pos.y)) b->life = 0;
         /* 联机命中：本地子弹打远程玩家，远程子弹打本地玩家。命中特效统一走下方 life<=0 分支 */
         if (b->life > 0) {
             if (b->from_player) {
@@ -1613,20 +1792,22 @@ static void render(void) {
         sy = randf(-g_shake, g_shake) * g_scale;
     }
     rlTranslatef(g_ox + sx, g_oy + sy, 0);
-    rlScalef(g_scale, g_scale, 1);
+    rlScalef(g_scale * WORLD_ZOOM, g_scale * WORLD_ZOOM, 1);
     rlTranslatef(-g_camera.x, -g_camera.y, 0);
 
-    /* 深色网格大地图：按整个物理窗口换算可见世界范围，连 letterbox 黑边
-     * 也铺上网格；游戏内容仍保持 800x600 逻辑比例居中。sx/sy 是物理像素
-     * 振动，世界层矩阵已含，这里反解时要减掉。*/
+    /* 背景：按整个物理窗口换算可见世界范围，连 letterbox 黑边也铺上。
+     * 世界内画 mmo 死亡公路地图，世界外仍是深色网格。sx/sy 是物理像素
+     * 振动，世界层矩阵已含，这里反解时要减掉；世界层还额外放大了 WORLD_ZOOM。 */
     int rw = GetRenderWidth(), rh = GetRenderHeight();
-    float wx0 = g_camera.x + (0  - g_ox - sx) / g_scale - 2.0f;
-    float wy0 = g_camera.y + (0  - g_oy - sy) / g_scale - 2.0f;
-    float wx1 = g_camera.x + (rw - g_ox - sx) / g_scale + 2.0f;
-    float wy1 = g_camera.y + (rh - g_oy - sy) / g_scale + 2.0f;
+    float wscale = g_scale * WORLD_ZOOM;
+    float wx0 = g_camera.x + (0  - g_ox - sx) / wscale - 2.0f;
+    float wy0 = g_camera.y + (0  - g_oy - sy) / wscale - 2.0f;
+    float wx1 = g_camera.x + (rw - g_ox - sx) / wscale + 2.0f;
+    float wy1 = g_camera.y + (rh - g_oy - sy) / wscale + 2.0f;
     int vx0 = (int)floorf(wx0), vy0 = (int)floorf(wy0);
     int vx1 = (int)ceilf(wx1),  vy1 = (int)ceilf(wy1);
     DrawRectangle(vx0, vy0, vx1 - vx0, vy1 - vy0, CLR_BG);
+    /* 世界外的深色网格（letterbox / 相机越界区域仍铺满，避免黑边） */
     for (int x = (vx0 / 80) * 80; x <= vx1; x += 80)
         DrawLineEx(V2((float)x, (float)vy0), V2((float)x, (float)vy1), 1, CLR_GRID);
     for (int y = (vy0 / 80) * 80; y <= vy1; y += 80)
@@ -1636,6 +1817,15 @@ static void render(void) {
         DrawLineEx(V2((float)x, (float)vy0), V2((float)x, (float)vy1), 1, grid_major);
     for (int y = (vy0 / 320) * 320; y <= vy1; y += 320)
         DrawLineEx(V2((float)vx0, (float)y), V2((float)vx1, (float)y), 1, grid_major);
+    /* mmo 死亡公路地图：把 SVG 生成的高清 PNG 拉伸铺满世界 0..WORLD_W × 0..WORLD_H，
+     * 与空气墙（可玩区边界）严格吻合。 */
+    if (g_map_tex >= 0 && g_tex[g_map_tex].id) {
+        DrawRectangle(0, 0, (int)WORLD_W, (int)WORLD_H, CLR_BG);
+        DrawTexturePro(g_tex[g_map_tex],
+                       (Rectangle){0, 0, (float)g_tex[g_map_tex].width, (float)g_tex[g_map_tex].height},
+                       (Rectangle){0, 0, WORLD_W, WORLD_H},
+                       V2(0, 0), 0, WHITE);
+    }
 
     draw_bullets();
     draw_player();
@@ -1827,6 +2017,15 @@ int main(int argc, char **argv) {
                g_sfx_ready ? "OK" : "无(静默降级)");
         printf("[selfcheck] SVG→PNG 缓存贴图数=%d 缓存目录=%s\n",
                g_tex_n, g_cache_dir);
+        /* 死亡公路地图背景贴图必须已加载（尺寸 > 0），否则背景会退回纯网格 */
+        {
+            int map_ok = (g_map_tex >= 0 && g_map_tex < g_tex_n &&
+                          g_tex[g_map_tex].width > 0 && g_tex[g_map_tex].height > 0);
+            printf("[selfcheck] 死亡公路地图贴图: idx=%d %dx%d OK=%d\n",
+                   g_map_tex, map_ok ? g_tex[g_map_tex].width : 0,
+                   map_ok ? g_tex[g_map_tex].height : 0, map_ok);
+            if (!map_ok) ok = 0;
+        }
 
         /* 镜头阻尼跟随：模拟向右移动 30 帧后应跟出初始位置且不越界 */
         Vector2 old_pos = g_player.pos, old_vel = g_player.vel, old_cam = g_camera;
@@ -1835,9 +2034,102 @@ int main(int argc, char **argv) {
         g_camera = V2(0, 0);
         for (int i = 0; i < 30; i++) camera_step(1.0f / FPS);
         printf("[selfcheck] 镜头阻尼=%.1f camera.x=%.1f (0<%.1f<=%.1f)\n",
-               CAMERA_DAMP, g_camera.x, g_camera.x, WORLD_W - LOGICAL_W);
-        if (!(g_camera.x > 0 && g_camera.x <= WORLD_W - LOGICAL_W)) ok = 0;
+               CAMERA_DAMP, g_camera.x, g_camera.x, WORLD_W - VIEW_W);
+        if (!(g_camera.x > 0 && g_camera.x <= WORLD_W - VIEW_W)) ok = 0;
         g_player.pos = old_pos; g_player.vel = old_vel; g_camera = old_cam;
+
+        /* mmo 死亡公路地图尺寸 + AABB 空气墙碰撞：
+         * 世界 1500×958；高速斜向撞墙不能穿出，且撞墙轴速度清零、另一轴仍可滑动。 */
+        printf("[selfcheck] 地图尺寸=%.0fx%.0f (mmo死亡公路 1500x958)\n", WORLD_W, WORLD_H);
+        if (!(WORLD_W == 1500.0f && WORLD_H == 958.0f)) ok = 0;
+        {
+            Vector2 p0 = g_player.pos, v0 = g_player.vel;
+            float hw = PLAYER_HIT_W * 0.5f, hh = PLAYER_HIT_H * 0.5f;
+            /* 从右上角高速冲向右下角：应被空气墙钳制在边界内 */
+            g_player.pos = V2(WORLD_W - hw - 1.0f, WORLD_H - hh - 1.0f);
+            Vector2 vel = V2(4000, 4000);          /* 一帧巨大位移，模拟高速穿墙 */
+            Vector2 moved = move_with_collision(g_player.pos, vel, &vel);
+            int inside = (moved.x >= hw && moved.x <= WORLD_W - hw &&
+                          moved.y >= hh && moved.y <= WORLD_H - hh);
+            int stopped = (vel.x == 0 && vel.y == 0);
+            printf("[selfcheck] AABB空气墙: 撞墙后位置(%.1f,%.1f) 内=%d 速度清零=%d\n",
+                   moved.x, moved.y, inside, stopped);
+            if (!(inside && stopped)) ok = 0;
+            /* 贴右墙时给一个纯向上速度：应仍能沿墙滑动（y 减少、x 不变） */
+            g_player.pos = moved;
+            Vector2 vel2 = V2(0, -100);
+            Vector2 slid = move_with_collision(g_player.pos, vel2, &vel2);
+            int slid_ok = (slid.y < moved.y - 1.0f && fabsf(slid.x - moved.x) < 0.01f);
+            printf("[selfcheck] 贴墙滑动: y %.1f->%.1f x不变=%d\n", moved.y, slid.y, slid_ok);
+            if (!slid_ok) ok = 0;
+            /* 绕行：贴右墙给斜向速度，x 被挡但 y 必须继续（"x 不能动就只动 y"）。
+             * 复用上面已验证可沿墙滑动的 moved 位置，只把纯 y 速度换成斜向速度。 */
+            g_player.pos = moved;
+            Vector2 vel3 = V2(4000, -100);
+            Vector2 around = move_with_collision(g_player.pos, vel3, &vel3);
+            /* 断言核心：x 被挡清零、y 仍能推进（"x 不能动就只动 y"）。
+             * 不要求 vel3.y 非零——y 途中若撞到像素障碍被清零属正常。 */
+            int around_ok = (around.y < moved.y - 1.0f && vel3.x == 0);
+            printf("[selfcheck] 撞墙绕行: x被挡=%d y继续=%.1f->%.1f 绕行OK=%d\n",
+                   vel3.x == 0, moved.y, around.y, around_ok);
+            if (!around_ok) ok = 0;
+            /* 斜面绕行：纯 x 前进被挡、但侧移能通时，应自动侧移一个 step（y 变化），
+             * 且速度大小保持（转到 y 轴）。动态搜索满足条件的点。 */
+            int slope_found = 0;
+            for (float ty = 100.0f; ty < 850.0f && !slope_found; ty += 11.0f) {
+                for (float tx = 100.0f; tx < 1400.0f; tx += 11.0f) {
+                    Vector2 c = V2(tx, ty);
+                    if (aabb_blocked(c, hw, hh)) continue;
+                    if (!world_solid(tx + hw + MOVE_STEP_MAX, ty)) continue;   /* 右方被挡 */
+                    if (slide_direction(c, 0, MOVE_STEP_MAX, hw, hh) == 0) continue; /* 侧移可绕 */
+                    Vector2 v = V2(60, 0);
+                    Vector2 r = move_with_collision(c, v, &v);
+                    int slid_y = fabsf(r.y - ty) > 0.5f;   /* 核心：纯 x 被挡时自动侧移绕行 */
+                    printf("[selfcheck] 斜面绕行: (%.0f,%.0f)→(%.0f,%.0f) 侧移绕行=%d 末速(%.0f,%.0f)\n",
+                           tx, ty, r.x, r.y, slid_y, v.x, v.y);
+                    if (!slid_y) ok = 0;
+                    slope_found = 1; break;
+                }
+            }
+            if (!slope_found) printf("[selfcheck] 斜面绕行: 未找到测试点（跳过）\n");
+            g_player.pos = p0; g_player.vel = v0;
+        }
+
+        /* scratch 视野：逻辑 800×600 但世界窗口=480×360，放大 1.667 倍 */
+        {
+            int zoom_ok = (fabsf(VIEW_W - 480.0f) < 0.01f && fabsf(VIEW_H - 360.0f) < 0.01f
+                           && WORLD_ZOOM > 1.6f && WORLD_ZOOM < 1.7f);
+            /* 鼠标屏幕中心换算到世界应落在相机 + 240/180 */
+            Vector2 mo0 = g_mouse_override;
+            g_mouse_override = V2(LOGICAL_W / 2, LOGICAL_H / 2);
+            Vector2 wc = mouse_world();
+            Vector2 expect = vadd(g_camera, V2(VIEW_W / 2, VIEW_H / 2));
+            float mr = sqrtf(vlen2(vsub(wc, expect)));
+            g_mouse_override = mo0;
+            printf("[selfcheck] scratch视野=%.0fx%.0f 放大=%.3f 鼠标中心→世界误差=%.3f\n",
+                   VIEW_W, VIEW_H, WORLD_ZOOM, mr);
+            if (!(zoom_ok && mr < 0.5f)) ok = 0;
+        }
+
+        /* 像素碰撞：碰撞箱 PNG 已加载；出生点可通行；障碍点 world_solid=1 */
+        {
+            int col_ok = (g_col_mask != NULL && g_col_w > 0 && g_col_h > 0);
+            Vector2 spawn = safe_spawn();
+            int spawn_free = !aabb_blocked(spawn, PLAYER_HIT_W * 0.5f, PLAYER_HIT_H * 0.5f);
+            int road_free = !world_solid(400, 300);
+            /* 视觉图与碰撞图共享原始坐标系、viewBox 不同；映射修正后同一坐标点两图对齐：
+             * 世界中心 (750,479) 在视觉图是公路，碰撞图也不该再误判为障碍。 */
+            int center_clear = !world_solid(750, 479);
+            /* 动态找一个真实障碍像素，确认 world_solid 能识别（映射没把障碍整体挪走） */
+            int found_obstacle = 0;
+            for (float ty = 100.0f; ty < 850.0f && !found_obstacle; ty += 13.0f)
+                for (float tx = 100.0f; tx < 1400.0f; tx += 13.0f)
+                    if (world_solid(tx, ty)) { found_obstacle = 1; break; }
+            printf("[selfcheck] 像素碰撞: 位图=%dx%d 加载=%d 出生点通=%d(%.0f,%.0f) 公路通=%d 中心通=%d 障碍可识别=%d\n",
+                   g_col_w, g_col_h, col_ok, spawn_free, spawn.x, spawn.y,
+                   road_free, center_clear, found_obstacle);
+            if (!(col_ok && spawn_free && road_free && center_clear && found_obstacle)) ok = 0;
+        }
 
         /* 开镜：镜头焦点应往鼠标方向平移，鼠标越靠边偏移越大（有上限） */
         {
@@ -1856,31 +2148,63 @@ int main(int argc, char **argv) {
             Vector2 t_down = camera_target();
             float dx = t_right.x - t_center.x, dy = t_down.y - t_center.y;
             printf("[selfcheck] 开镜镜头: 鼠标右移 dx=%.1f 鼠标下移 dy=%.1f (期望 >0，上限<=%.0f)\n",
-                   dx, dy, LOGICAL_W * ADS_CAM_MAX);
-            if (!(dx > 1.0f && dy > 1.0f && dx <= LOGICAL_W * ADS_CAM_MAX + 1.0f
-                  && dy <= LOGICAL_H * ADS_CAM_MAX + 1.0f)) ok = 0;
+                   dx, dy, LOGICAL_W * ADS_CAM_MAX / WORLD_ZOOM);
+            if (!(dx > 1.0f && dy > 1.0f
+                  && dx <= LOGICAL_W * ADS_CAM_MAX / WORLD_ZOOM + 1.0f
+                  && dy <= LOGICAL_H * ADS_CAM_MAX / WORLD_ZOOM + 1.0f)) ok = 0;
             g_player.pos = p0; g_player.vel = v0; g_camera = c0;
             g_ads = ads0; g_mouse_override = mo0;
         }
 
-        /* 后坐力：玩家位移永久保留（不回弹），准星 kick 会衰减归位 */
+        /* 后坐力：玩家位移永久保留（不回弹），准星 kick 会衰减归位；且不能把玩家推进墙里 */
         {
             Vector2 p0 = g_player.pos, a0 = g_player.aim;
             float cr0 = g_cross_rise, ck0 = g_cross_kick;
-            g_player.pos = V2(WORLD_W / 2, WORLD_H / 2);
+            float hw = PLAYER_HIT_W * 0.5f, hh = PLAYER_HIT_H * 0.5f;
+            /* 选一个四周可通行的公路点（世界中心是障碍车辆，不能用） */
+            Vector2 start = V2(SPAWN_X, SPAWN_Y);
+            for (int try_n = 0; try_n < 400 && aabb_blocked(start, hw, hh); try_n++)
+                start.y -= 4.0f;
+            g_player.pos = start;
             g_player.aim = V2(1, 0);
             on_fired();
-            float pushed = (WORLD_W / 2) - g_player.pos.x;       /* 应后退 RECOIL_PUSH */
+            float pushed = start.x - g_player.pos.x;             /* 应后退 RECOIL_PUSH */
+            int not_in_wall = !aabb_blocked(g_player.pos, hw, hh);
             for (int i = 0; i < 120; i++) {                      /* 模拟 2 秒衰减 */
                 float decay = powf(0.94f, 1.0f);
                 g_cross_rise *= decay; g_cross_kick *= decay;
                 if (g_cross_kick < 0.01f) { g_cross_rise = 0; g_cross_kick = 0; }
             }
-            float stayed = (WORLD_W / 2) - g_player.pos.x;       /* 位移应原地保持 */
-            printf("[selfcheck] 后坐力: 推开=%.1f 残留=%.1f (期望 %.1f/%.1f) 准星归位=%s\n",
-                   pushed, stayed, RECOIL_PUSH, RECOIL_PUSH, g_cross_kick < 0.01f ? "OK" : "FAIL");
+            float stayed = start.x - g_player.pos.x;             /* 位移应原地保持 */
+            printf("[selfcheck] 后坐力: 推开=%.1f 残留=%.1f (期望 %.1f/%.1f) 不进墙=%d 准星归位=%s\n",
+                   pushed, stayed, RECOIL_PUSH, RECOIL_PUSH, not_in_wall,
+                   g_cross_kick < 0.01f ? "OK" : "FAIL");
             if (!(fabsf(pushed - RECOIL_PUSH) < 0.01f && fabsf(stayed - RECOIL_PUSH) < 0.01f
-                  && g_cross_kick < 0.01f)) ok = 0;
+                  && not_in_wall && g_cross_kick < 0.01f)) ok = 0;
+
+            /* 朝墙后退：动态搜索一个右侧紧邻障碍、且自身可通行的点，朝左射击
+             * （aim=-x → 后坐力 +x 推进障碍），必须被像素障碍挡住、不能进墙。 */
+            Vector2 wp = V2(0, 0);
+            int found = 0;
+            for (float ty = 200.0f; ty < 700.0f && !found; ty += 7.0f) {
+                for (float tx = 100.0f; tx < 1400.0f; tx += 7.0f) {
+                    Vector2 cand = V2(tx, ty);
+                    if (!aabb_blocked(cand, hw, hh) && world_solid(tx + hw + 6.0f, ty)) {
+                        wp = cand; found = 1; break;
+                    }
+                }
+            }
+            if (found) {
+                g_player.pos = wp;
+                g_player.aim = V2(-1, 0);                /* 朝左射 → 右退 → 撞障碍 */
+                on_fired();
+                int wall_safe = !aabb_blocked(g_player.pos, hw, hh);
+                printf("[selfcheck] 后坐力撞墙: 起点(%.0f,%.0f)→(%.0f,%.0f) 不进墙=%d\n",
+                       wp.x, wp.y, g_player.pos.x, g_player.pos.y, wall_safe);
+                if (!wall_safe) ok = 0;
+            } else {
+                printf("[selfcheck] 后坐力撞墙: 未找到测试点（跳过）\n");
+            }
             g_player.pos = p0; g_player.aim = a0; g_cross_rise = cr0; g_cross_kick = ck0;
         }
 
