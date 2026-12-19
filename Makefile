@@ -72,7 +72,7 @@ mac-dist: main.c
 		-framework Cocoa -framework OpenGL -framework IOKit \
 		-framework CoreFoundation -framework CoreVideo \
 		-framework AudioToolbox -framework GameController \
-		-framework ForceFeedback -lm
+		-framework ForceFeedback -framework QuartzCore -framework Metal -lm
 	@mkdir -p dist_macos/assets/cache dist_macos/assets/sfx
 	@cp -r assets/*.svg dist_macos/assets/
 	@cp -r assets/cache/*.png dist_macos/assets/cache/
