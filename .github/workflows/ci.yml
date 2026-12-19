@@ -16,7 +16,7 @@ env:
 
 jobs:
   linux:
-    name: Linux 构建与验收
+    name: Linux 构建与验收 + 打包
     runs-on: ubuntu-latest
     steps:
       - name: 检出代码
@@ -34,18 +34,27 @@ jobs:
         run: |
           curl -fsSL -o /tmp/raylib.tar.gz \
             "https://github.com/raysan5/raylib/releases/download/${RAYLIB_VERSION}/raylib-${RAYLIB_VERSION}_linux_amd64.tar.gz"
-          mkdir -p /tmp/raylib
-          tar xzf /tmp/raylib.tar.gz -C /tmp/raylib --strip-components=1
-          cat > /tmp/raylib/raylib.pc <<'EOF'
-          prefix=/tmp/raylib
+          mkdir -p thirdparty/raylib-linux
+          tar xzf /tmp/raylib.tar.gz -C thirdparty/raylib-linux --strip-components=1
+          cat > thirdparty/raylib-linux/raylib.pc <<'EOF'
+          prefix=${pcfiledir}
           Name: raylib
           Description: raylib
           Version: 6.2
           Libs: -L${prefix}/lib -lraylib -lpthread -ldl -lm
           Cflags: -I${prefix}/include
           EOF
-          echo "PKG_CONFIG_PATH=/tmp/raylib" >> "$GITHUB_ENV"
-          echo "LD_LIBRARY_PATH=/tmp/raylib/lib" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$GITHUB_WORKSPACE/thirdparty/raylib-linux" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/thirdparty/raylib-linux/lib" >> "$GITHUB_ENV"
+
+      - name: 生成 SVG 缓存
+        run: |
+          mkdir -p assets/cache
+          for svg in assets/*.svg; do
+            name=$(basename "$svg" .svg)
+            rsvg-convert -z 3 "$svg" -o "assets/cache/$name.png"
+          done
+          echo "生成 PNG: $(ls assets/cache/*.png | wc -l)"
 
       - name: 构建
         run: make
@@ -60,6 +69,17 @@ jobs:
       - name: 联机测试
         # GitHub Runner 上组播可能不通，失败只告警不阻断
         run: make nettest || echo "::warning::组播在 CI 环境不可用，联机测试跳过"
+
+      - name: 打包 Linux 分发包
+        run: |
+          make linux-dist
+          cd dist_linux && zip -r ../laststand-linux.zip .
+
+      - name: 上传 Linux 包
+        uses: actions/upload-artifact@v4
+        with:
+          name: laststand-linux
+          path: laststand-linux.zip
 
       - name: 上传验收截图
         uses: actions/upload-artifact@v4
@@ -110,21 +130,75 @@ jobs:
           name: laststand-windows
           path: laststand-windows.zip
 
+  macos:
+    name: macOS 应用打包
+    runs-on: macos-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 librsvg
+        run: brew install librsvg
+
+      - name: 下载 raylib 6.2 macOS 库
+        run: |
+          curl -fsSL -o /tmp/rlmac.tar.gz \
+            "https://github.com/raysan5/raylib/releases/download/${RAYLIB_VERSION}/raylib-${RAYLIB_VERSION}_macos.tar.gz"
+          mkdir -p thirdparty/raylib-macos
+          tar xzf /tmp/rlmac.tar.gz -C thirdparty/raylib-macos --strip-components=1
+
+      - name: 生成 SVG 缓存
+        run: |
+          mkdir -p assets/cache
+          for svg in assets/*.svg; do
+            name=$(basename "$svg" .svg)
+            rsvg-convert -z 3 "$svg" -o "assets/cache/$name.png"
+          done
+          echo "生成 PNG: $(ls assets/cache/*.png | wc -l)"
+
+      - name: 构建并打包 macOS 分发包
+        run: make mac-dist
+
+      - name: 打包为 zip
+        run: cd dist_macos && zip -r ../laststand-macos.zip .
+
+      - name: 上传 macOS 包
+        uses: actions/upload-artifact@v4
+        with:
+          name: laststand-macos
+          path: laststand-macos.zip
+
   release:
     name: 发布 Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows]
+    needs: [linux, windows, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - name: 下载 Linux 包
+        uses: actions/download-artifact@v4
+        with:
+          name: laststand-linux
+          path: packages/linux
+
       - name: 下载 Windows 包
         uses: actions/download-artifact@v4
         with:
           name: laststand-windows
+          path: packages/windows
+
+      - name: 下载 macOS 包
+        uses: actions/download-artifact@v4
+        with:
+          name: laststand-macos
+          path: packages/macos
 
       - name: 发布
         uses: softprops/action-gh-release@v2
         with:
-          files: laststand-windows.zip
+          files: |
+            packages/linux/laststand-linux.zip
+            packages/windows/laststand-windows.zip
+            packages/macos/laststand-macos.zip
           generate_release_notes: true

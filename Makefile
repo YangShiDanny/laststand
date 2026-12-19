@@ -1,6 +1,8 @@
 CC      ?= gcc
 WINCC   ?= x86_64-w64-mingw32-gcc
 WINRL   := thirdparty/raylib-win64
+MACRL   := thirdparty/raylib-macos
+LINRL   := thirdparty/raylib-linux
 
 # 平台检测：Windows(MinGW/MSYS/CYGWIN) 链接 ws2_32；Linux 用 pkg-config 的 raylib
 UNAME   := $(shell uname -s 2>/dev/null)
@@ -42,6 +44,44 @@ win: main.c
 	@printf '@echo off\r\nlaststand.exe assets\r\npause\r\n' > dist_win/run_win.bat
 	@echo "完成: laststand.exe + dist_win/ (把 dist_win 整包拷到 Windows 即可)"
 
+# Linux 分发包：用 $(LINRL) 预编译库，二进制 + assets + 音效 + libraylib.so + run.sh
+# 未指定 LINRL 时用 pkg-config 的系统 raylib（只复制二进制，动态库交系统）
+linux-dist: main.c
+	@echo "构建 Linux 分发包"
+	@if [ -d "$(LINRL)" ]; then \
+		$(CC) -O2 -Wall -I$(LINRL)/include main.c -o laststand \
+			-L$(LINRL)/lib -lraylib $(shell pkg-config --libs raylib 2>/dev/null | tr ' ' '\n' | grep -v -- '-lraylib' | tr '\n' ' ') -lm; \
+	else \
+		$(CC) $(CFLAGS) main.c -o laststand $(LDFLAGS); \
+	fi
+	@mkdir -p dist_linux/assets/cache dist_linux/assets/sfx
+	@cp -r assets/*.svg dist_linux/assets/
+	@cp -r assets/cache/*.png dist_linux/assets/cache/
+	@cp -r assets/sfx/*.wav dist_linux/assets/sfx/
+	@cp laststand dist_linux/
+	@if [ -d "$(LINRL)" ]; then cp $(LINRL)/lib/libraylib.so* dist_linux/; fi
+	@printf '#!/bin/sh\ncd "$$(dirname "$$0")"\nexport LD_LIBRARY_PATH=.:$$LD_LIBRARY_PATH\nexec ./laststand "$$@"\n' > dist_linux/run.sh
+	@chmod +x dist_linux/run.sh
+	@echo "完成: dist_linux/ (run.sh 启动)"
+
+# macOS 分发包：用 $(MACRL) 预编译静态库，单文件二进制 + assets + 音效
+mac-dist: main.c
+	@echo "构建 macOS 分发包 (clang)"
+	clang -O2 -Wall -I$(MACRL)/include main.c -o laststand_mac \
+		$(MACRL)/lib/libraylib.a \
+		-framework Cocoa -framework OpenGL -framework IOKit \
+		-framework CoreFoundation -framework CoreVideo \
+		-framework AudioToolbox -framework GameController \
+		-framework ForceFeedback -lm
+	@mkdir -p dist_macos/assets/cache dist_macos/assets/sfx
+	@cp -r assets/*.svg dist_macos/assets/
+	@cp -r assets/cache/*.png dist_macos/assets/cache/
+	@cp -r assets/sfx/*.wav dist_macos/assets/sfx/
+	@cp laststand_mac dist_macos/laststand
+	@printf '#!/bin/sh\ncd "$$(dirname "$$0")"\nexec ./laststand "$$@"\n' > dist_macos/run.sh
+	@chmod +x dist_macos/run.sh
+	@echo "完成: dist_macos/ (run.sh 启动)"
+
 # 只预生成缓存，不开窗口
 precache: laststand
 	@./laststand --prepare
@@ -71,8 +111,8 @@ nettest: laststand
 	 echo "nettest PASS" || { echo "nettest FAIL"; exit 1; }
 
 clean:
-	rm -f laststand laststand.exe *.png.bak
+	rm -f laststand laststand.exe laststand_mac *.png.bak
 	rm -f assets/cache/*.png
 	rmdir assets/cache 2>/dev/null || true
 
-.PHONY: all precache acc nettest win clean
+.PHONY: all precache acc nettest win linux-dist mac-dist clean

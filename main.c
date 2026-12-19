@@ -673,8 +673,13 @@ static void init_game(const char *asset_dir) {
         "/usr/share/fonts/adobe-source-han-sans/SourceHanSansCN-Light.otf",
         "/home/myth/.local/share/fonts/SourceHanSansCN-ExtraLight.otf",
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        /* macOS 系统自带中文字体（按优先级） */
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Light.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/Library/Fonts/Arial Unicode.ttf",
     };
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < (int)(sizeof(fontpaths) / sizeof(fontpaths[0])); i++) {
         if (!FileExists(fontpaths[i])) continue;
         g_font = LoadFontEx(fontpaths[i], 48, cps, n);
         g_font_loaded = g_font.texture.id != 0;
